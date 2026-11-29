@@ -72,8 +72,11 @@ def _key_from_text(text: str) -> Optional[str]:
 
 def fetch_site_key() -> str:
     """Find the public API key sermonaudio.com uses: page state first, then its JS bundles."""
-    resp = session.get(SITE + "/", timeout=30)
-    resp.raise_for_status()
+    try:
+        resp = session.get(SITE + "/", timeout=30)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        raise ApiError(f"Could not load sermonaudio.com to get its API key: {e}") from e
     html = resp.text
     key = _key_from_nuxt_payload(html) or _key_from_text(html)
     if not key:
@@ -119,7 +122,15 @@ def _get(path: str, params: dict = None) -> dict:
     key = _ensure_key()
     url = f"{API}/{path.lstrip('/')}"
     for attempt in range(4):
-        resp = session.get(url, params=params, headers={"X-API-Key": key}, timeout=30)
+        try:
+            resp = session.get(url, params=params, headers={"X-API-Key": key}, timeout=30)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            if attempt < 3:
+                time.sleep(2 ** attempt)
+                continue
+            raise ApiError(f"Could not reach SermonAudio: {e}") from e
+        except requests.RequestException as e:
+            raise ApiError(f"Request to {url} failed: {e}") from e
         if resp.status_code == 401 and attempt == 0:
             # Site key rotated; fetch a fresh one once. Your own key is never replaced.
             if os.environ.get("SAPY_API_KEY") or config.load_config().get("api_key"):
@@ -133,7 +144,10 @@ def _get(path: str, params: dict = None) -> dict:
             return {}
         if not resp.ok:
             raise ApiError(f"HTTP {resp.status_code} from {url}")
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ApiError(f"Unreadable response from {url}") from e
     raise ApiError(f"Gave up on {url}")
 
 
@@ -217,10 +231,17 @@ def series_feed(series_id: str) -> dict:
     import xml.etree.ElementTree as ET
     from email.utils import parsedate_to_datetime
 
-    resp = session.get(f"{FEED}/{series_id}", timeout=30)
-    resp.raise_for_status()
-    root = ET.fromstring(resp.content)
+    try:
+        resp = session.get(f"{FEED}/{series_id}", timeout=30)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+    except requests.RequestException as e:
+        raise ApiError(f"Could not load the feed for series {series_id}: {e}") from e
+    except ET.ParseError as e:
+        raise ApiError(f"The feed for series {series_id} isn't valid RSS ({e}).") from e
     channel = root.find("channel")
+    if channel is None:
+        raise ApiError(f"The feed for series {series_id} has no channel.")
     itunes = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
     items = []
     for it in channel.findall("item"):

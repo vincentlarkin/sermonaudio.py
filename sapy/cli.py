@@ -455,7 +455,7 @@ def interactive(opts) -> int:
             return 0
         try:
             run_target(resolve(text), opts, ask_format=True)
-        except (ValueError, api.ApiError) as e:
+        except (ValueError, OSError, api.ApiError) as e:
             print(f"Error: {e}")
         except KeyboardInterrupt:
             print("\nStopped.")
@@ -463,16 +463,26 @@ def interactive(opts) -> int:
 
 # ---------- config ----------
 
+def unknown_setting(key: str) -> int:
+    print(f"Unknown setting {key}. Settings: {', '.join(config.DEFAULTS)}")
+    return 2
+
+
 def config_cmd(args: List[str]) -> int:
     if len(args) >= 3 and args[0] == "set":
         key, value = args[1], " ".join(args[2:])
         if key not in config.DEFAULTS:
-            print(f"Unknown setting {key}. Settings: {', '.join(config.DEFAULTS)}")
-            return 2
+            return unknown_setting(key)
         if isinstance(config.DEFAULTS[key], bool):
             value = value.lower() in ("1", "true", "yes", "on")
         elif isinstance(config.DEFAULTS[key], int):
-            value = int(value)
+            try:
+                value = int(value)
+            except ValueError:
+                value = 0
+            if value < 1:
+                print(f"{key} must be a whole number of 1 or more.")
+                return 2
         elif key == "download_dir":
             value = os.path.abspath(os.path.expanduser(value))
         elif key == "quality":
@@ -484,7 +494,9 @@ def config_cmd(args: List[str]) -> int:
         print(f"{key} = {shown}")
         return 0
     if len(args) == 2 and args[0] == "unset":
-        config.save_config(args[1], config.DEFAULTS.get(args[1], ""))
+        if args[1] not in config.DEFAULTS:
+            return unknown_setting(args[1])
+        config.save_config(args[1], config.DEFAULTS[args[1]])
         print(f"{args[1]} reset.")
         return 0
     print(f"Config file: {config.config_path()}")
@@ -496,6 +508,16 @@ def config_cmd(args: List[str]) -> int:
 
 
 # ---------- entry point ----------
+
+def positive_int(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"needs a whole number of 1 or more, not {text!r}")
+    return n
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -510,11 +532,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-F", "--formats", action="store_true", help="show the formats a sermon has, with sizes")
     p.add_argument("-s", "--series", dest="series_pick", action="store_true",
                    help="for a speaker or broadcaster: pick one of their series (lists them with -l / -y)")
-    p.add_argument("-n", "--limit", type=int,
+    p.add_argument("-n", "--limit", type=positive_int,
                    help="only N sermons: the newest for a speaker/broadcaster, the first N of a series")
     p.add_argument("--oldest", action="store_true", help="with -n on a speaker/broadcaster, take the oldest N")
     p.add_argument("--newest", action="store_true", help="newest first in search; with -n on a series, the latest N")
-    p.add_argument("-j", "--jobs", type=int, help="parallel downloads (default: workers setting, 3)")
+    p.add_argument("-j", "--jobs", type=positive_int, help="parallel downloads (default: workers setting, 3)")
     p.add_argument("-y", "--yes", action="store_true", help="don't ask, just download")
     p.add_argument("-l", "--list", action="store_true", help="list what would be downloaded and stop")
     p.add_argument("-V", "--version", action="version", version=f"sapy {__version__}")
@@ -554,7 +576,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             show_search(text, "newest-published" if opts.newest else None)
             return 0
         return run_target(resolve(text, kind), opts)
-    except (ValueError, api.ApiError) as e:
+    except (ValueError, OSError, api.ApiError) as e:  # OSError covers disk errors and stray requests errors
         print(f"Error: {e}")
         return 1
     except KeyboardInterrupt:

@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+import requests
+
 from . import api
 
 CLOUD = "https://cloud.sermonaudio.com/media"
@@ -178,40 +180,61 @@ def formats(sermon_id: str, video: bool = True) -> Dict[Tuple[str, str], Optiona
     return dict(zip(wanted, sizes))
 
 
-def _fetch(url: str, dest: Path, progress: Optional[Callable[[int, int], None]] = None) -> bool:
-    """Download url to dest via dest.part, resuming if a .part exists. False if unavailable."""
-    part = dest.with_name(dest.name + ".part")
-    have = part.stat().st_size if part.exists() else 0
-    headers = {"Range": f"bytes={have}-"} if have else {}
-    with api.session.get(url, headers=headers, stream=True, timeout=60) as r:
-        if r.status_code in (403, 404, 410, 422):
-            return False
-        if r.status_code == 416:  # .part already complete
-            os.replace(part, dest)
-            return True
-        r.raise_for_status()
-        ctype = r.headers.get("Content-Type", "")
-        if "html" in ctype or "mpegurl" in ctype:
-            return False
-        if r.status_code != 206:
-            have = 0
-        total = _total_size(r, have)
-        if _is_placeholder(r.headers, total):
-            return False
-        done = have
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with open(part, "ab" if have else "wb") as f:
-            for chunk in r.iter_content(256 * 1024):
-                if _cancel.is_set():
-                    raise Cancelled()  # .part stays for resuming next time
-                f.write(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
-    if total and part.stat().st_size < total:
-        raise IOError(f"connection dropped at {part.stat().st_size} of {total} bytes; run again to resume")
-    os.replace(part, dest)
-    return True
+def _fetch(url: str, dest: Path, progress: Optional[Callable[[int, int], None]] = None,
+           part: Optional[Path] = None) -> bool:
+    """Download url to dest via a .part file (dest.part unless given), resuming if it exists.
+    False if unavailable. Network failures raise api.ApiError and keep the .part for next time."""
+    part = part or dest.with_name(dest.name + ".part")
+    try:
+        return _fetch_part(url, dest, part, progress)
+    except requests.RequestException as e:
+        raise api.ApiError(f"download failed ({e}); run again to resume") from e
+
+
+def _fetch_part(url: str, dest: Path, part: Path, progress: Optional[Callable[[int, int], None]]) -> bool:
+    for _ in range(2):  # the second pass only runs after discarding a .part that doesn't fit
+        have = part.stat().st_size if part.exists() else 0
+        headers = {"Range": f"bytes={have}-"} if have else {}
+        with api.session.get(url, headers=headers, stream=True, timeout=60) as r:
+            if r.status_code in (403, 404, 410, 422):
+                return False
+            if r.status_code == 416:
+                # Nothing left past the .part. It's complete only if it's exactly the remote size;
+                # otherwise it's from a different file or an older upload, so start over.
+                m = re.search(r"/(\d+)$", r.headers.get("Content-Range", ""))
+                if have and m and int(m.group(1)) == have:
+                    os.replace(part, dest)
+                    return True
+                part.unlink(missing_ok=True)
+                continue
+            r.raise_for_status()
+            ctype = r.headers.get("Content-Type", "")
+            if "html" in ctype or "mpegurl" in ctype:
+                return False
+            if r.status_code != 206:
+                have = 0
+            total = _total_size(r, have)
+            if _is_placeholder(r.headers, total):
+                return False
+            done = have
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(part, "ab" if have else "wb") as f:
+                for chunk in r.iter_content(256 * 1024):
+                    if _cancel.is_set():
+                        raise Cancelled()  # .part stays for resuming next time
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+        size = part.stat().st_size
+        if total and size < total:
+            raise api.ApiError(f"connection dropped at {size:,} of {total:,} bytes; run again to resume")
+        if total and size > total:
+            part.unlink()
+            raise api.ApiError(f"got {size:,} bytes but expected {total:,}; run again to download it fresh")
+        os.replace(part, dest)
+        return True
+    raise api.ApiError("the server refused to resume the download (HTTP 416); run again")
 
 
 def tag(path: Path, s: Sermon) -> None:
@@ -248,7 +271,9 @@ def download_sermon(s: Sermon, root: str, media: str = "audio", quality: str = "
     chain = quality_chain(media, quality)
     for q in chain:
         dest = target_path(s, root, media, q)
-        if _fetch(media_url(s.sermon_id, media, q), dest, progress):
+        # Audio qualities share a file name, so keep their partial downloads apart.
+        part = dest.with_name(f"{dest.name}.{q}.part") if media == "audio" else None
+        if _fetch(media_url(s.sermon_id, media, q), dest, progress, part):
             tag(dest, s)
             return "downloaded", dest
     return "missing", target_path(s, root, media, chain[0])
