@@ -1,9 +1,13 @@
+import contextlib
+import io
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import requests
 
 from sapy import api, cli, config, download
 from sapy.download import Sermon, _number_series, clean, normalize_quality, quality_chain, target_path
@@ -147,6 +151,150 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cli.main(["config", "set", "workers", "5"]), 0)
             self.assertEqual(config.load_config()["workers"], 5)
             self.assertEqual(cli.main(["config", "set", "nope", "1"]), 2)
+
+    def test_bad_values_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": d}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["config", "set", "workers", "abc"]), 2)
+            self.assertEqual(cli.main(["config", "set", "workers", "0"]), 2)
+            self.assertEqual(cli.main(["config", "set", "workers", "-3"]), 2)
+            self.assertEqual(config.load_config()["workers"], 3)
+
+    def test_unset(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": d}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["config", "unset", "nope"]), 2)
+            self.assertNotIn("nope", config.load_config())
+            cli.main(["config", "set", "workers", "6"])
+            self.assertEqual(cli.main(["config", "unset", "workers"]), 0)
+            self.assertEqual(config.load_config()["workers"], 3)
+
+    def test_counts_must_be_positive(self):
+        p = cli.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            for args in (["-j", "0"], ["-j", "-2"], ["-n", "-5"], ["-n", "x"]):
+                with self.assertRaises(SystemExit, msg=args):
+                    p.parse_args(args)
+        self.assertEqual((p.parse_args(["-j", "4", "-n", "2"]).jobs, p.parse_args(["-n", "2"]).limit), (4, 2))
+
+
+def response(status=200, headers=None, chunks=(), json_data=None):
+    """A mocked requests response that also works as a context manager."""
+    r = mock.MagicMock(status_code=status, headers=headers or {}, ok=status < 400)
+    r.__enter__.return_value = r
+    r.iter_content.return_value = iter(chunks)
+    r.json.return_value = json_data
+    return r
+
+
+class NetworkErrorTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        d = stack.enter_context(tempfile.TemporaryDirectory())
+        stack.enter_context(mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": d, "SAPY_API_KEY": "test"}))
+        stack.enter_context(mock.patch.object(api, "_api_key", None))
+        self.sleep = stack.enter_context(mock.patch.object(api.time, "sleep"))
+        self.out = d
+
+    def test_api_retries_dropped_connections(self):
+        with mock.patch.object(api.session, "get",
+                               side_effect=[requests.ConnectionError("reset"), response(json_data={"ok": 1})]):
+            self.assertEqual(api.sermon("1"), {"ok": 1})
+
+    def test_api_outage_is_an_api_error(self):
+        with mock.patch.object(api.session, "get", side_effect=requests.ConnectionError("down")) as get:
+            with self.assertRaises(api.ApiError):
+                api.sermon("1")
+        self.assertEqual(get.call_count, 4)
+
+    def test_unreadable_json_is_an_api_error(self):
+        r = response()
+        r.json.side_effect = ValueError("not json")
+        with mock.patch.object(api.session, "get", return_value=r), self.assertRaises(api.ApiError):
+            api.sermon("1")
+
+    def test_site_and_feed_failures_are_api_errors(self):
+        with mock.patch.object(api.session, "get", side_effect=requests.Timeout("slow")):
+            with self.assertRaises(api.ApiError):
+                api.fetch_site_key()
+            with self.assertRaises(api.ApiError):
+                api.series_feed("1")
+        bad = mock.Mock(content=b"<html>not rss", raise_for_status=lambda: None)
+        with mock.patch.object(api.session, "get", return_value=bad), self.assertRaises(api.ApiError):
+            api.series_feed("1")
+
+    def test_cli_prints_errors_instead_of_tracebacks(self):
+        out = io.StringIO()
+        with mock.patch.object(api.session, "get", side_effect=requests.ConnectionError("down")), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["search", "grace"]), 1)
+            self.assertEqual(cli.main(["-o", self.out, "21422247165025"]), 1)
+        self.assertIn("Error:", out.getvalue())
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dest = Path(d.name) / "x.mp3"
+        self.part = Path(d.name) / "x.mp3.part"
+
+    def fetch(self, *responses):
+        with mock.patch.object(api.session, "get", side_effect=list(responses)) as get:
+            ok = download._fetch("u", self.dest)
+        return ok, [c.kwargs["headers"] for c in get.call_args_list]
+
+    def test_416_with_a_complete_part_finishes(self):
+        self.part.write_bytes(b"a" * 100)
+        ok, headers = self.fetch(response(416, {"Content-Range": "bytes */100"}))
+        self.assertTrue(ok)
+        self.assertEqual(self.dest.read_bytes(), b"a" * 100)
+        self.assertEqual(headers, [{"Range": "bytes=100-"}])
+
+    def test_416_with_a_wrong_size_part_starts_over(self):
+        self.part.write_bytes(b"a" * 500)
+        ok, headers = self.fetch(response(416, {"Content-Range": "bytes */100"}),
+                                 response(200, {"Content-Length": "100"}, [b"b" * 100]))
+        self.assertTrue(ok)
+        self.assertEqual(self.dest.read_bytes(), b"b" * 100)
+        self.assertEqual(headers, [{"Range": "bytes=500-"}, {}])
+        self.assertFalse(self.part.exists())
+
+    def test_truncated_download_keeps_the_part(self):
+        with self.assertRaises(api.ApiError):
+            self.fetch(response(200, {"Content-Length": "100"}, [b"b" * 40]))
+        self.assertEqual(self.part.stat().st_size, 40)
+        self.assertFalse(self.dest.exists())
+
+    def test_connection_lost_mid_download_keeps_the_part(self):
+        def chunks():
+            yield b"b" * 40
+            raise requests.ConnectionError("reset")
+        r = response(200, {"Content-Length": "100"})
+        r.iter_content.return_value = chunks()
+        with self.assertRaises(api.ApiError):
+            self.fetch(r)
+        self.assertEqual(self.part.stat().st_size, 40)
+
+    def test_audio_qualities_do_not_share_a_part(self):
+        s = Sermon("1", title="T", speaker="S")
+        root = str(self.dest.parent)
+        with mock.patch.object(api.session, "get", side_effect=[
+                response(200, {"Content-Length": "1000"}, [b"h" * 500]),  # high quality, cut off halfway
+                response(200, {"Content-Length": "100"}, [b"l" * 100])]) as get, \
+                mock.patch.object(download, "tag"):
+            with self.assertRaises(api.ApiError):
+                download.download_sermon(s, root, "audio", "high")
+            status, path = download.download_sermon(s, root, "audio", "low")
+        self.assertEqual((status, path.read_bytes()), ("downloaded", b"l" * 100))
+        self.assertEqual(get.call_args.kwargs["headers"], {})  # didn't resume the high-quality part
+        self.assertEqual([p.stat().st_size for p in path.parent.glob("*.part")], [500])
+
+    def test_bulk_with_nonpositive_workers_still_runs(self):
+        with mock.patch.object(download, "download_sermon", return_value=("skipped", Path("x"))):
+            counts = download.download_many([Sermon("1"), Sermon("2")], "/r", workers=-3)
+        self.assertEqual(counts["skipped"], 2)
 
 
 if __name__ == "__main__":
